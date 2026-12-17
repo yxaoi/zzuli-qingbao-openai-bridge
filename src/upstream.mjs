@@ -82,13 +82,38 @@ export class Upstream {
 
   async initialize(signal) {
     if (this.token && this.expires > Date.now() + 60000) return;
+    // An expired visitor token cannot reliably be refreshed. Re-enter the
+    // public visitor flow before selecting any cached conversation IDs.
+    if (this.token && this.expires <= Date.now()) this.resetSession();
     if (this.token) {
-      const refreshed = await this.request("/api/chat/v2/refreshToken", { method: "POST", signed: false, signal });
-      if (!refreshed?.token) throw new ApiError(502, "访客会话续期失败，请重启服务", "session_expired");
-      this.token = refreshed.token;
-      this.expires = this.tokenExpiry();
-      return;
+      try {
+        const refreshed = await this.request("/api/chat/v2/refreshToken", { method: "POST", signed: false, signal });
+        if (!refreshed?.token) throw new ApiError(502, "上游会话续期响应缺少令牌", "upstream_protocol_error");
+        const expires = this.tokenExpiry(refreshed.token);
+        if (expires <= Date.now() + 60000) throw new ApiError(502, "上游续期令牌有效期不足", "upstream_protocol_error");
+        this.token = refreshed.token;
+        this.expires = expires;
+        return;
+      } catch (error) {
+        // Only an explicit authentication expiry is recoverable here.
+        // Permission denials, throttling and network errors must surface.
+        if (error.code !== "upstream_http_401") throw error;
+        this.resetSession();
+      }
     }
+    try { await this.establishSession(signal); }
+    catch (error) { this.resetSession(); throw error; }
+  }
+
+  resetSession() {
+    this.token = "";
+    this.expires = 0;
+    this.user = undefined;
+    this.checkCode = undefined;
+    this.cookies.clear();
+  }
+
+  async establishSession(signal) {
     const params = { visitorAgentModel: 1, visitorAgentId: this.agentId };
     const initial = await this.request("/api/chat/v2/chat/getChatInitSetting", { params, signal });
     if (!initial?.sessionNonce) throw new ApiError(502, "上游没有提供访客会话，可能已要求登录", "visitor_unavailable");
@@ -96,17 +121,19 @@ export class Upstream {
     if (!session?.userInfo?.token) throw new ApiError(502, "未能建立访客会话", "visitor_unavailable");
     this.token = session.userInfo.token;
     this.expires = this.tokenExpiry();
-    try {
-      const setting = await this.request("/api/chat/v2/chat/getChatInitSetting", { params, signal });
-      if (!setting?.checkCode || !setting.userInfo?.id || !setting.userInfo?.code) throw new ApiError(502, "上游会话配置不完整", "upstream_protocol_error");
-      this.user = setting.userInfo;
-      this.checkCode = setting.checkCode;
-      this.generation++;
-    } catch (error) { this.token = ""; this.cookies.clear(); throw error; }
+    const setting = await this.request("/api/chat/v2/chat/getChatInitSetting", { params, signal });
+    if (!setting?.checkCode || !setting.userInfo?.id || !setting.userInfo?.code) throw new ApiError(502, "上游会话配置不完整", "upstream_protocol_error");
+    this.user = setting.userInfo;
+    this.checkCode = setting.checkCode;
+    this.generation++;
   }
 
-  tokenExpiry() {
-    try { return JSON.parse(Buffer.from(this.token.split(".")[1], "base64url").toString()).exp * 1000; }
+  tokenExpiry(token = this.token) {
+    try {
+      const seconds = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString()).exp;
+      if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) throw new Error("Invalid expiry");
+      return seconds * 1000;
+    }
     catch { throw new ApiError(502, "上游访客令牌格式异常", "upstream_protocol_error"); }
   }
 
