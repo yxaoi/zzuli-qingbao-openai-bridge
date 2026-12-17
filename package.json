@@ -1,0 +1,18 @@
+{
+  "name": "zzuli-qingbao-openai-bridge",
+  "version": "1.0.0",
+  "description": "A dependency-free OpenAI Chat Completions adapter for Qingbao, with streaming and WorkBuddy text conversation support.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lxr11221/zzuli-qingbao-openai-bridge.git"
+  },
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test",
+    "probe": "node scripts/probe.mjs"
+  }
+}

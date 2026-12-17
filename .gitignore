@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+*.log
+research/
+.runtime/
+node_modules/
+coverage/
+*.network-request
+*.network-response
+.DS_Store
+Thumbs.db
