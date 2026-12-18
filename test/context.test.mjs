@@ -16,6 +16,71 @@ async function fixture(t, contextOverflow, maxChars = 100) {
   return { upstream, post: messages => fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, { method: "POST", headers: { Authorization: "Bearer test", "Content-Type": "application/json" }, body: JSON.stringify({ model: "qingbao", messages }) }) };
 }
 const longHistory = [{ role: "system", content: "长提示词".repeat(100) }, { role: "user", content: "旧问题" }, { role: "assistant", content: "旧回答" }, { role: "user", content: "保留我的最后一问😀" }];
+for (const policy of ["reject", "latest-user"]) {
+  test(`${policy}: local length rejection preserves the native conversation for a shorter retry`, async t => {
+    const { post, upstream } = await fixture(t, policy);
+    const initial = [{ role: "user", content: "记住第一问" }];
+    const first = await (await post(initial)).json();
+    const prefix = [...initial, first.choices[0].message];
+    const rejected = await post([...prefix, { role: "user", content: "超长".repeat(200) }]);
+    assert.equal(rejected.status, 413);
+    await rejected.json();
+    assert.equal(upstream.calls.length, 1);
+    const retryMessages = [...prefix, { role: "user", content: "缩短后重试" }];
+    const retry = await post(retryMessages);
+    assert.equal(retry.status, 200);
+    assert.equal(retry.headers.get("x-bridge-context"), "native-history");
+    await retry.json();
+    assert.deepEqual(upstream.calls[1], { text: "缩短后重试", chatId: "test-chat" });
+    // The successful retry still consumes the old prefix; a fork must replay.
+    const fork = await post(retryMessages);
+    assert.equal(fork.status, 200);
+    await fork.json();
+    assert.equal(upstream.calls[2].chatId, 0);
+    assert.match(upstream.calls[2].text, /记住第一问/);
+  });
+}
+test("a failed upstream continuation never restores potentially advanced conversation state", async t => {
+  const { post, upstream } = await fixture(t, "reject");
+  const initial = [{ role: "user", content: "第一问" }];
+  const first = await (await post(initial)).json();
+  const messages = [...initial, first.choices[0].message, { role: "user", content: "继续" }];
+  const originalChat = upstream.chat;
+  upstream.chat = async function* (text, options) {
+    this.calls.push({ text, chatId: options.chatId });
+    throw new ApiError(502, "connection lost", "upstream_incomplete");
+  };
+  const failed = await post(messages);
+  assert.equal(failed.status, 502);
+  await failed.json();
+  assert.equal(upstream.calls[1].chatId, "test-chat");
+  upstream.chat = originalChat;
+  const retry = await post(messages);
+  assert.equal(retry.status, 200);
+  await retry.json();
+  assert.equal(upstream.calls[2].chatId, 0);
+});
+test("native continuation exceeds the total replay URL limit while each new question fits", async t => {
+  const { post, upstream } = await fixture(t, "reject");
+  const encoder = new Upstream();
+  encoder.user = { id: "test-user", code: "test-code" };
+  encoder.checkCode = "Y2hlY2s=";
+  upstream.validatePrompt = encoder.validatePrompt.bind(encoder);
+  const messages = [];
+  for (let round = 0; round < 8; round++) {
+    const content = `第${round}轮：` + "合成测试资料。".repeat(60);
+    messages.push({ role: "user", content });
+    const response = await post(messages);
+    assert.equal(response.status, 200);
+    if (round) {
+      assert.equal(response.headers.get("x-bridge-context"), "native-history");
+      assert.deepEqual(upstream.calls[round], { text: content, chatId: "test-chat" });
+    }
+    messages.push((await response.json()).choices[0].message);
+  }
+  assert.ok(Buffer.byteLength(messages.map(m => m.content).join("")) > 7500);
+  assert.throws(() => encoder.validatePrompt(messages.map(m => m.content).join("\n")), error => error.code === "context_too_long");
+});
 test("default rejects overflow without silently dropping context", async t => {
   const { post, upstream } = await fixture(t, "reject");
   const response = await post(longHistory); assert.equal(response.status, 413); assert.equal(upstream.calls.length, 0);

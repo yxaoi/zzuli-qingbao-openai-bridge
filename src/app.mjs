@@ -120,9 +120,8 @@ export function createApp({ upstream, apiKey, model = "qingbao", timeoutMs = 180
       const scope = [body.user || "default", compatibility.textOnly, !!workbuddyHistory];
       const cacheKey = keyFor(scope, messages.slice(0, -1));
       const previous = cache.get(cacheKey);
-      // A conversation is consumed once: retries and forks must not mutate an already advanced upstream chat.
-      cache.delete(cacheKey);
       const valid = previous && previous.generation === upstream.generation && previous.expires > Date.now();
+      if (previous && !valid) cache.delete(cacheKey);
       if (valid) res.setHeader("X-Bridge-Context", "native-history");
       let chatId = valid ? previous.chatId : 0;
       let prompt = valid ? messages.at(-1).content : transcript(messages);
@@ -173,6 +172,11 @@ export function createApp({ upstream, apiKey, model = "qingbao", timeoutMs = 180
         signal.throwIfAborted();
         if (!res.write(`data: ${JSON.stringify(data)}\n\n`)) await once(res, "drain", { signal });
       }
+      signal.throwIfAborted();
+      // Consume only after local validation, immediately before advancing this chat.
+      // No await between lookup and consumption: concurrent forks cannot reuse it.
+      // Once dispatch starts, failures must not restore potentially advanced state.
+      if (valid && chatId === previous.chatId) cache.delete(cacheKey);
       for await (const part of upstream.chat(prompt, { chatId, signal })) {
         if (body.stream && !res.headersSent) {
           res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache", "X-Accel-Buffering": "no" });
